@@ -105,7 +105,7 @@ class TopologicalSorter:
         # if the user wants to catch the CycleError, that's fine,
         # they can continue using the instance to grab as many
         # nodes as possible before cycles block more progress
-        cycle = self._find_cycle()
+        cycle = None if self._is_acyclic() else self._find_cycle()
         if cycle:
             raise CycleError("nodes are in a cycle", cycle)
 
@@ -200,6 +200,24 @@ class TopologicalSorter:
             self._nfinished += 1
 
     # See note "On Finding Cycles" at the bottom.
+    def _is_acyclic(self):
+        # Kahn's algorithm.  When there is no cycle (the usual case), this
+        # is faster than looking for one with _find_cycle(), which is only
+        # needed to report the nodes of a cycle.
+        n2i = self._node2info
+        remaining = {node: info.npredecessors for node, info in n2i.items()}
+        ready = self._ready_nodes.copy()
+        visited = 0
+        while ready:
+            node = ready.pop()
+            visited += 1
+            for successor in n2i[node].successors:
+                count = remaining[successor] - 1
+                remaining[successor] = count
+                if not count:
+                    ready.append(successor)
+        return visited == len(n2i)
+
     def _find_cycle(self):
         n2i = self._node2info
         stack = []

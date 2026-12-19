@@ -127,6 +127,35 @@ class TestTopologicalSort(unittest.TestCase):
         # Cycle in the middle of the graph
         self._assert_cycle({1: {2}, 2: {3}, 3: {2, 4}, 4: {5}}, [3, 2])
 
+    def test_acyclic_and_cyclic_detection(self):
+        # Duplicated dependencies still count as acyclic.
+        ts = graphlib.TopologicalSorter({1: [0, 0], 2: [1, 0, 1], 0: []})
+        ts.prepare()
+        self.assertEqual(list(graphlib.TopologicalSorter(
+            {1: [0, 0], 2: [1, 0, 1], 0: []}).static_order()), [0, 1, 2])
+        # A self loop, and a cycle that no ready node leads to.
+        for graph in ({0: [0]}, {0: [], 1: [2], 2: [1]}, {0: [], 1: [0, 2], 2: [1]}):
+            with self.subTest(graph=graph):
+                ts = graphlib.TopologicalSorter(graph)
+                with self.assertRaises(graphlib.CycleError) as cm:
+                    ts.prepare()
+                cycle = cm.exception.args[1]
+                self.assertEqual(cycle[0], cycle[-1])
+                for a, b in zip(cycle, cycle[1:]):
+                    self.assertIn(a, graph[b])
+        # Detection must not disturb the nodes that can still be processed.
+        ts = graphlib.TopologicalSorter({0: [], 1: [2], 2: [1]})
+        with self.assertRaises(graphlib.CycleError):
+            ts.prepare()
+        self.assertEqual(ts.get_ready(), (0,))
+        ts.done(0)
+        self.assertEqual(ts.get_ready(), ())
+
+    def test_large_acyclic_graph(self):
+        graph = {i: list(range(max(0, i - 3), i)) for i in range(3000)}
+        self.assertEqual(list(graphlib.TopologicalSorter(graph).static_order()),
+                         list(range(3000)))
+
     def test_calls_before_prepare(self):
         ts = graphlib.TopologicalSorter()
 
