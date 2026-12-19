@@ -136,7 +136,7 @@ import sys
 
 from fractions import Fraction
 from decimal import Decimal
-from itertools import compress, count, groupby, repeat
+from itertools import compress, count, groupby, islice, repeat
 from bisect import bisect_left, bisect_right
 from math import hypot, sqrt, fabs, exp, erfc, log, fsum, sumprod
 from math import isfinite, isinf, pi, sin, cosh
@@ -1485,12 +1485,42 @@ def _sum(data):
     count = 0
     types = set()
     partials = {}
+    fast_float = True
 
-    for typ, values in groupby(data, type):
-        types.add(typ)
-        for n, d in map(_exact_ratio, values):
-            count += 1
-            partials[d] = partials.get(d, 0) + n
+    if type(data) is list:
+        # Slicing a list is cheaper than pulling items from an iterator.
+        if len(data) <= _CHUNK_SIZE:
+            chunks = (data,)
+        else:
+            chunks = (data[i : i + _CHUNK_SIZE]
+                      for i in range(0, len(data), _CHUNK_SIZE))
+    else:
+        it = iter(data)
+        chunks = iter(lambda: list(islice(it, _CHUNK_SIZE)), [])
+
+    for chunk in chunks:
+        n = len(chunk)
+        count += n
+        if n >= _MIN_FAST_CHUNK:
+            # Homogeneous runs of floats and ints can be summed exactly
+            # without converting each element to a numerator and denominator.
+            first = type(chunk[0])
+            if first is float and fast_float:
+                if list(map(type, chunk)).count(float) == n:
+                    if _add_exact_float_sum(chunk, partials):
+                        types.add(float)
+                        continue
+                    fast_float = False  # NaN, infinity, or too wide a range
+            elif first is int:
+                if list(map(type, chunk)).count(int) == n:
+                    # The builtin sum() of ints is exact; the denominator is 1.
+                    partials[1] = partials.get(1, 0) + sum(chunk)
+                    types.add(int)
+                    continue
+        for typ, values in groupby(chunk, type):
+            types.add(typ)
+            for num, den in map(_exact_ratio, values):
+                partials[den] = partials.get(den, 0) + num
 
     if None in partials:
         # The sum will be a NAN or INF. We can ignore all the finite
@@ -1503,6 +1533,48 @@ def _sum(data):
 
     T = reduce(_coerce, types, int)  # or raise TypeError
     return (T, total, count)
+
+
+_CHUNK_SIZE = 4096        # bounds the memory used when the data is an iterator
+_MIN_FAST_CHUNK = 8       # below this, the fixed overhead outweighs the gain
+_MAX_PARTS = 3            # give up on data whose exact sum is too wide
+
+
+def _add_exact_float_sum(chunk, partials):
+    """Add the exact sum of a list of floats to the *partials* dict.
+
+    Returns True on success.  Returns False, leaving *partials* unchanged,
+    for inputs that this fast path does not handle: NaN, infinity,
+    intermediate overflow, or a sum that needs too many parts.
+
+    The exact sum is represented as a short list of floats.  The first is the
+    correctly rounded sum computed by math.fsum().  Each subsequent float is
+    the correctly rounded value of what remains after subtracting the
+    earlier ones.  Every value involved is an integer multiple of 2**-1074,
+    so a nonzero remainder can never round to zero.  Therefore, the loop
+    only ends with a zero remainder when the decomposition is exact.
+
+    """
+    buf = chunk[:]
+    try:
+        part = fsum(buf)
+        if not isfinite(part):
+            return False
+        parts = [part]
+        buf.append(-part)
+        while part := fsum(buf):
+            if len(parts) == _MAX_PARTS:
+                return False
+            parts.append(part)
+            buf.append(-part)
+    except (OverflowError, ValueError):
+        return False
+
+    # All denominators are powers of two, so use the largest as common one.
+    ratios = [part.as_integer_ratio() for part in parts]
+    d = max(den for _, den in ratios)
+    partials[d] = partials.get(d, 0) + sum(n * (d // den) for n, den in ratios)
+    return True
 
 
 def _ss(data, c=None):

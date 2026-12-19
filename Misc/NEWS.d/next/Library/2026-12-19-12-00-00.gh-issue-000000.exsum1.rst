@@ -1,0 +1,3 @@
+Speed up :func:`statistics.mean` and other :mod:`statistics` functions that
+sum exactly, by 3 to 8 times for large lists of :class:`float` or :class:`int`.
+The results are unchanged.

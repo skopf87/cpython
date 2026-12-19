@@ -1250,6 +1250,141 @@ class SumTortureTest(NumericTestCase):
         self.assertApproxEqual(float(num), 2.0e-96, rel=5e-16)
 
 
+class SumFastPathTest(unittest.TestCase):
+    # Tests for the exact fast paths for large runs of floats and ints.
+    # The reference is the exact sum computed with Fractions.
+
+    @staticmethod
+    def exact(data):
+        return sum(map(Fraction, data), Fraction(0))
+
+    def check(self, data, count=None):
+        data = list(data)
+        T, total, n = statistics._sum(data)
+        self.assertIs(T, float)
+        self.assertIs(type(total), Fraction)
+        self.assertEqual(total, self.exact(data))
+        self.assertEqual(n, len(data) if count is None else count)
+        # All input types must give the same answer.
+        for wrapper in (tuple, iter, lambda d: (x for x in d)):
+            T2, total2, n2 = statistics._sum(wrapper(data))
+            self.assertEqual((T2, total2, n2), (T, total, n))
+
+    def test_sizes_around_chunk_and_gate_boundaries(self):
+        rnd = random.Random(8675309)
+        for n in (1, 7, 8, 9, 15, 16, 17, 4095, 4096, 4097, 8192, 8193, 12289):
+            with self.subTest(n=n):
+                self.check([rnd.gauss(0.0, 1e3) for _ in range(n)])
+
+    def test_exactness_where_builtin_sum_and_fsum_are_not(self):
+        data = [0.1] * 1000 + [1e16, -1e16] * 10
+        self.check(data)
+        self.assertNotEqual(self.exact(data), Fraction(math.fsum(data)))
+
+    def test_cancellation(self):
+        self.check([1e100, 1.0, -1e100] * 100)
+        self.check([1e300, 1e-300, -1e300] * 100)
+
+    def test_wide_exponent_range(self):
+        # Needs many correction terms, so exercises the fallback.
+        rnd = random.Random(42)
+        data = [rnd.uniform(-1.0, 1.0) * 2.0 ** rnd.randint(-1070, 1020)
+                for _ in range(5000)]
+        self.check(data)
+
+    def test_subnormals_and_extremes(self):
+        tiny = 5e-324
+        big = sys.float_info.max
+        self.check([tiny] * 100)
+        self.check([-tiny, tiny] * 50 + [tiny] * 3)
+        self.check([big, -big] * 50 + [1.0] * 20)
+        self.check([big] * 8 + [-big] * 8 + [tiny] * 8)
+
+    def test_intermediate_overflow(self):
+        # The sum is finite but partial sums overflow math.fsum().
+        big = sys.float_info.max
+        data = [big] * 20 + [-big] * 20 + [1.0] * 5
+        self.check(data)
+
+    def test_zeros(self):
+        self.check([0.0] * 100)
+        self.check([-0.0] * 100)
+        self.check([0.0, -0.0] * 50)
+
+    def test_nan_and_inf(self):
+        inf = math.inf
+        data = [1.0] * 100
+        for special in (inf, -inf):
+            T, total, n = statistics._sum(data + [special] + data)
+            self.assertIs(T, float)
+            self.assertEqual(total, special)
+            self.assertEqual(n, 201)
+        T, total, n = statistics._sum(data + [math.nan] + data)
+        self.assertTrue(math.isnan(total))
+        T, total, n = statistics._sum([inf] * 20 + [-inf] * 20)
+        self.assertTrue(math.isnan(total))
+        # A special value in a later chunk
+        T, total, n = statistics._sum(data * 100 + [inf])
+        self.assertEqual(total, inf)
+
+    def test_int_runs(self):
+        rnd = random.Random(1)
+        for n in (1, 8, 9, 100, 5000):
+            data = [rnd.randrange(-10**30, 10**30) for _ in range(n)]
+            T, total, count = statistics._sum(data)
+            self.assertIs(T, int)
+            self.assertEqual(total, sum(data))
+            self.assertEqual(count, n)
+        T, total, count = statistics._sum([2**2000, 1, -2**2000] * 10)
+        self.assertEqual((T, total, count), (int, 10, 30))
+
+    def test_mixed_types_use_general_path(self):
+        data = [0.5] * 20 + [1] * 20 + [Fraction(1, 3)] * 20
+        T, total, n = statistics._sum(data)
+        self.assertIs(T, float)
+        self.assertEqual(total, 10 + 20 + Fraction(20, 3))
+        self.assertEqual(n, 60)
+        T, total, n = statistics._sum([1] * 20 + [True] * 20)
+        self.assertIs(T, int)
+        self.assertEqual((total, n), (40, 40))
+        T, total, n = statistics._sum([Decimal('0.1')] * 20)
+        self.assertIs(T, Decimal)
+        self.assertEqual(total, Fraction(2))
+
+    def test_float_subclass_is_not_treated_as_exact_float(self):
+        class MyFloat(float):
+            def as_integer_ratio(self):
+                return (2, 1)       # deliberately different
+        T, total, n = statistics._sum([MyFloat(1.0)] * 20)
+        self.assertIs(T, MyFloat)
+        self.assertEqual(total, 40)
+
+    def test_errors_are_unchanged(self):
+        with self.assertRaises(TypeError):
+            statistics._sum([1.0] * 20 + ['x'])
+        with self.assertRaises(TypeError):
+            statistics._sum([1.0] * 20 + [Decimal(1)])
+
+    def test_iterator_is_consumed_lazily_in_bounded_chunks(self):
+        consumed = 0
+        def gen():
+            nonlocal consumed
+            for i in range(100_000):
+                consumed += 1
+                yield 0.5
+        T, total, n = statistics._sum(gen())
+        self.assertEqual((T, total, n), (float, 50_000, 100_000))
+        self.assertEqual(consumed, 100_000)
+
+    def test_public_results_unchanged(self):
+        data = [0.1] * 1000 + [1e16, -1e16] * 10
+        self.assertEqual(statistics.mean(data), float(self.exact(data) / len(data)))
+        data = list(range(1, 101))
+        self.assertEqual(statistics.mean(data), 50.5)
+        self.assertEqual(statistics.mean([1.5] * 100), 1.5)
+        self.assertEqual(statistics.pvariance([0.5] * 50 + [1.5] * 50), 0.25)
+
+
 class SumSpecialValues(NumericTestCase):
     # Test that sum works correctly with IEEE-754 special values.
 
