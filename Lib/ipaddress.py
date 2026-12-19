@@ -683,14 +683,34 @@ class _BaseNetwork(_IPAddressBase):
         """
         network = int(self.network_address)
         broadcast = int(self.broadcast_address)
-        for x in range(network + 1, broadcast):
-            yield self._address_class(x)
+        return self._addresses(network + 1, broadcast)
 
     def __iter__(self):
         network = int(self.network_address)
         broadcast = int(self.broadcast_address)
-        for x in range(network, broadcast + 1):
-            yield self._address_class(x)
+        return self._addresses(network, broadcast + 1)
+
+    def _addresses(self, start, stop):
+        # Generate the addresses with integer values in range(start, stop).
+        # The values are valid by construction, so when the address class is
+        # one of the standard ones, skip the checks done by its constructor.
+        address_class = self._address_class
+        if address_class is IPv4Address:
+            new = object.__new__
+            for x in range(start, stop):
+                address = new(IPv4Address)
+                address._ip = x
+                yield address
+        elif address_class is IPv6Address:
+            new = object.__new__
+            for x in range(start, stop):
+                address = new(IPv6Address)
+                address._ip = x
+                address._scope_id = None
+                yield address
+        else:
+            for x in range(start, stop):
+                yield address_class(x)
 
     def __getitem__(self, n):
         network = int(self.network_address)
@@ -2447,8 +2467,7 @@ class IPv6Network(_BaseV6, _BaseNetwork):
         """
         network = int(self.network_address)
         broadcast = int(self.broadcast_address)
-        for x in range(network + 1, broadcast + 1):
-            yield self._address_class(x)
+        return self._addresses(network + 1, broadcast + 1)
 
     @property
     def is_site_local(self):
